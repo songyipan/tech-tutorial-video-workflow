@@ -43,6 +43,18 @@ def fmt_srt(t: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+def fmt_chapter_ts(t: float) -> str:
+    sec = max(0, int(round(t)))
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def snap_fps(t: float, fps: int) -> float:
+    """将时间对齐到精确的整数帧边界（默认 60fps），彻底杜绝 Editroom set_transition 1 帧微缝报错。"""
+    return round(round(t * fps) / fps, 6)
+
+
 def load_asr_chars(asr_json: pathlib.Path, seg_global_start: float) -> list[tuple[str, float, float]]:
     """兼容 mlx-whisper / faster-whisper / openai-whisper 的词级时间戳 JSON，拆成单字符时间戳序列。"""
     data = json.loads(asr_json.read_text(encoding="utf-8"))
@@ -321,14 +333,31 @@ def main() -> None:
                 "char_count": sum(len(normalize_chars(l)) for l in b["lines"]),
             })
 
-    total_dur = round(float(plan.get("total_dur", 0.0)) + 0.5, 3)
+    # 将 beat_starts 对齐到精确整数帧并闭合为背靠背零黑帧的 visual_events
+    fps = int(sb.get("fps", 60))
+    total_dur = snap_fps(float(plan.get("total_dur", 0.0)) + 0.5, fps)
+    intro_dur = float(plan.get("intro_dur", 0.0))
+
+    snapped_starts: list[float] = []
+    for i, ev in enumerate(beat_starts):
+        if i == 0:
+            st = 0.0
+        elif i == 1 and beat_starts[0]["label"] == "00_intro" and intro_dur > 0:
+            # 开头露脸段以实际可用时长封顶，避免与第 1 段之间出现 0.15s 黑缝
+            st = snap_fps(min(ev["start"], intro_dur), fps)
+        else:
+            st = snap_fps(ev["start"], fps)
+        if snapped_starts and st <= snapped_starts[-1]:
+            st = snap_fps(snapped_starts[-1] + 1.0 / fps, fps)
+        snapped_starts.append(st)
+
     visual_events: list[dict[str, Any]] = []
     sfx_events: list[dict[str, Any]] = []
 
     for i, ev in enumerate(beat_starts):
-        st = 0.0 if i == 0 else ev["start"]
-        et = beat_starts[i + 1]["start"] if i + 1 < len(beat_starts) else total_dur
-        dur = round(et - st, 3)
+        st = snapped_starts[i]
+        et = snapped_starts[i + 1] if i + 1 < len(beat_starts) else total_dur
+        dur = round(et - st, 6)
         if dur <= 0.1:
             warnings.append(f"[ERROR] 画面拍点 {ev['beat_id']} ({ev['label']}) 时长异常: {dur}s")
         cps = ev["char_count"] / max(0.1, dur)
@@ -341,8 +370,8 @@ def main() -> None:
             "segment": ev["segment"],
             "beat_id": ev["beat_id"],
             "label": ev["label"],
-            "start": round(st, 3),
-            "end": round(et, 3),
+            "start": st,
+            "end": et,
             "dur": dur,
             "transition": ev["transition"],
         })
@@ -350,11 +379,24 @@ def main() -> None:
             sfx_events.append({
                 "beat_id": ev["beat_id"],
                 "sfx": ev["sfx"],
-                "start": round(st, 3),
+                "start": st,
             })
+
+    # 自动派生 B 站 / YouTube 分段章节时间戳（0 Token 附赠！）
+    seg_first_start: dict[str, float] = {}
+    for ve in visual_events:
+        seg_first_start.setdefault(ve["segment"], ve["start"])
+    chapter_lines = []
+    for seg in sb["segments"]:
+        sid = seg["segment_id"]
+        if sid in seg_first_start:
+            chapter_lines.append(f"{fmt_chapter_ts(seg_first_start[sid])} {seg.get('title', sid)}")
+    out_chapters = base_dir / f"{project}_章节时间戳.txt"
+    out_chapters.write_text("\n".join(chapter_lines) + "\n", encoding="utf-8")
 
     aligned = {
         "project": project,
+        "fps": fps,
         "alignment_modes": sorted(modes_used),
         "total_dur": total_dur,
         "segments": plan.get("segments", {}),
@@ -374,9 +416,10 @@ def main() -> None:
     out_srt = base_dir / f"{project}_字幕.srt"
     out_srt.write_text("\n".join(srt_blocks), encoding="utf-8")
 
-    print(f"OK: 对齐模式 = {sorted(modes_used)}")
+    print(f"OK: 对齐模式 = {sorted(modes_used)} (已精确对齐 {fps}fps 整数帧边界)")
     print(f"OK: {len(visual_events)} 段画面 + {len(sfx_events)} 处音效 + {len(all_subs)} 条字幕 -> {out_aligned}")
     print(f"OK: SRT 字幕 -> {out_srt}")
+    print(f"OK: 章节时间戳 -> {out_chapters}")
     if diff_alerts:
         print(f"\n=== 口语临场改词 Diff 提示 ({len(diff_alerts)} 处，建议核对是否同步更新字幕) ===")
         for a in diff_alerts:

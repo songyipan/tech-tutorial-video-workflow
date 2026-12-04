@@ -23,6 +23,25 @@ import sys
 from typing import Any
 
 
+DEFAULT_LOCAL_MODEL_DIR = pathlib.Path.home() / ".cache" / "mlx-whisper" / "whisper-large-v3-turbo-q4"
+
+
+def ensure_local_model(model: str) -> str:
+    """若使用默认模型，优先复用本地 ~/.cache/mlx-whisper/whisper-large-v3-turbo-q4，缺失时自动走 ModelScope 国内满速下载。"""
+    if model != "mlx-community/whisper-large-v3-turbo-q4":
+        return model
+    cfg = DEFAULT_LOCAL_MODEL_DIR / "config.json"
+    wts = DEFAULT_LOCAL_MODEL_DIR / "weights.npz"
+    if cfg.exists() and wts.exists() and wts.stat().st_size > 100_000_000:
+        return str(DEFAULT_LOCAL_MODEL_DIR)
+    DEFAULT_LOCAL_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    base = "https://modelscope.cn/models/mlx-community/whisper-large-v3-turbo-q4/resolve/master"
+    print(f"Downloading whisper-large-v3-turbo-q4 from ModelScope -> {DEFAULT_LOCAL_MODEL_DIR} ...")
+    subprocess.run(["curl", "-fSL", f"{base}/config.json", "-o", str(cfg)], check=True)
+    subprocess.run(["curl", "-fSL", "-C", "-", f"{base}/weights.npz", "-o", str(wts)], check=True)
+    return str(DEFAULT_LOCAL_MODEL_DIR)
+
+
 def find_mlx_cli() -> str | None:
     found = shutil.which("mlx_whisper")
     if found:
@@ -45,24 +64,67 @@ def detect_engine() -> str | None:
     return None
 
 
+def find_mlx_python() -> str | None:
+    """找到 uv tool install mlx-whisper 所在的隔离 Python 解释器（可单进程循环转写多文件不重复加载模型）。"""
+    cand = pathlib.Path.home() / ".local" / "share" / "uv" / "tools" / "mlx-whisper" / "bin" / "python"
+    if cand.exists():
+        return str(cand)
+    return None
+
+
+def transcribe_batch_mlx_cli(audio_paths: list[pathlib.Path], out_dir: pathlib.Path, model: str) -> None:
+    """单进程循环转写所有音频，分别保存为独立 <segment_id>.json，避免 CLI 覆盖同名文件与尾静音幻觉。"""
+    import os
+    env = os.environ.copy()
+    env["HF_HUB_DISABLE_XET"] = "1"
+    mlx_py = find_mlx_python()
+    if mlx_py:
+        helper = (
+            "import json, pathlib, sys, mlx_whisper\n"
+            "model, out_dir = sys.argv[1], pathlib.Path(sys.argv[2])\n"
+            "for p in sys.argv[3:]:\n"
+            "    ap = pathlib.Path(p)\n"
+            "    seg_id = ap.stem[:-6] if ap.stem.endswith('_clean') else ap.stem\n"
+            "    dst = out_dir / f'{seg_id}.json'\n"
+            "    res = mlx_whisper.transcribe(str(ap), path_or_hf_repo=model, language='zh', word_timestamps=True, condition_on_previous_text=False)\n"
+            "    dst.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding='utf-8')\n"
+            "    print(f'  ASR OK: {ap.name} -> {dst.name} ({len(res.get(\"segments\", []))} segs)', flush=True)\n"
+        )
+        subprocess.run([mlx_py, "-c", helper, model, str(out_dir), *[str(p) for p in audio_paths]], check=True, env=env)
+        return
+
+    cli = find_mlx_cli() or "mlx_whisper"
+    for p in audio_paths:
+        seg_id = p.stem[:-6] if p.stem.endswith("_clean") else p.stem
+        subprocess.run([
+            cli, str(p),
+            "--model", model,
+            "--language", "zh",
+            "--word-timestamps", "True",
+            "--condition-on-previous-text", "False",
+            "--output-format", "json",
+            "--output-name", seg_id,
+            "--output-dir", str(out_dir),
+        ], check=True, env=env)
+
+
 def transcribe_file(engine: str, audio_path: pathlib.Path, out_json: pathlib.Path, model: str) -> dict[str, Any]:
     out_json.parent.mkdir(parents=True, exist_ok=True)
     if engine == "mlx_whisper_cli":
         import os
         env = os.environ.copy()
-        env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+        env["HF_HUB_DISABLE_XET"] = "1"
         cli = find_mlx_cli() or "mlx_whisper"
         subprocess.run([
             cli, str(audio_path),
             "--model", model,
             "--language", "zh",
             "--word-timestamps", "True",
+            "--condition-on-previous-text", "False",
             "--output-format", "json",
+            "--output-name", out_json.stem,
             "--output-dir", str(out_json.parent),
         ], check=True, env=env)
-        generated = out_json.parent / f"{audio_path.stem}.json"
-        if generated != out_json and generated.exists():
-            generated.replace(out_json)
         return json.loads(out_json.read_text(encoding="utf-8"))
 
     if engine == "mlx_whisper":
@@ -142,7 +204,7 @@ def main() -> None:
     parser.add_argument("--chunks", type=pathlib.Path, default=pathlib.Path("work/inspect/chunks.json"))
     parser.add_argument("--audio-dir", type=pathlib.Path, default=pathlib.Path("work/audio_clean"))
     parser.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("work/asr"))
-    parser.add_argument("--model", default="mlx-community/whisper-large-v3-turbo", help="ASR 模型名称")
+    parser.add_argument("--model", default="mlx-community/whisper-large-v3-turbo-q4", help="ASR 模型名称")
     args = parser.parse_args()
 
     engine = detect_engine()
@@ -150,13 +212,14 @@ def main() -> None:
         print(
             "未检测到本地中文 ASR 引擎。\n"
             "建议在 Apple Silicon Mac 上执行一次安装（离线免费、秒级转写）：\n"
-            "  uv tool install mlx-whisper\n"
+            "  uv tool install --index-url https://pypi.tuna.tsinghua.edu.cn/simple mlx-whisper\n"
             "安装后重新运行本脚本即可自动检出重录废句并实现毫秒级四锁对齐。",
             file=sys.stderr,
         )
         sys.exit(2)
 
-    print(f"Using local ASR engine: {engine} (model={args.model})")
+    model_ref = ensure_local_model(args.model) if engine in ("mlx_whisper_cli", "mlx_whisper") else args.model
+    print(f"Using local ASR engine: {engine} (model={model_ref})")
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.mode == "retakes":
@@ -165,7 +228,7 @@ def main() -> None:
         for key, info in chunks_data.items():
             src = pathlib.Path(info["file"])
             out_json = args.out_dir / f"{key}.json"
-            data = json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else transcribe_file(engine, src, out_json, args.model)
+            data = json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else transcribe_file(engine, src, out_json, model_ref)
             c_texts = extract_chunk_texts(data, info["chunks"])
             suspect_map[key] = flag_retakes(key, info["chunks"], c_texts)
         report_path = args.out_dir / "retake_candidates.json"
@@ -176,11 +239,15 @@ def main() -> None:
         if not wavs:
             print(f"未在 {args.audio_dir} 找到 *_clean.wav", file=sys.stderr)
             sys.exit(1)
-        for wav in wavs:
-            seg_id = wav.stem.removesuffix("_clean")
-            out_json = args.out_dir / f"{seg_id}.json"
-            print(f"Transcribing {wav.name} -> {out_json.name} ...")
-            transcribe_file(engine, wav, out_json, args.model)
+        if engine == "mlx_whisper_cli":
+            print(f"Batch transcribing {len(wavs)} files in one model load...")
+            transcribe_batch_mlx_cli(wavs, args.out_dir, model_ref)
+        else:
+            for wav in wavs:
+                seg_id = wav.stem.removesuffix("_clean")
+                out_json = args.out_dir / f"{seg_id}.json"
+                print(f"Transcribing {wav.name} -> {out_json.name} ...")
+                transcribe_file(engine, wav, out_json, model_ref)
         print(f"OK: 已完成 {len(wavs)} 段精剪音频的词级转写 -> {args.out_dir}")
 
 

@@ -15,6 +15,17 @@ description: >-
 
 ---
 
+## 环境依赖（Skill 目录仅存轻脚本，大体积二进制/权重放系统缓存）
+
+| 依赖 | 作用 | 安装/缓存位置（仅首次安装，后续永久离线复用） |
+| :--- | :--- | :--- |
+| `ffmpeg` / `ffprobe` | 音频精剪、画面切片与字幕合入 | `/opt/homebrew/bin/ffmpeg`（`brew install ffmpeg`） |
+| `swift`（macOS 自带） | CoreText `PingFang SC` 渲染暖黄高亮字幕 | 系统自带 `/usr/bin/swift`（零 pip 依赖） |
+| `mlx-whisper` | Apple Silicon 离线中文词级 ASR + 挑废句 | `~/.local/bin/mlx_whisper`（首次缺省时执行 `uv tool install --index-url https://pypi.tuna.tsinghua.edu.cn/simple mlx-whisper`） |
+| `whisper-large-v3-turbo-q4` | 4-bit 量化中文语音权重（~442 MB） | `~/.cache/mlx-whisper/whisper-large-v3-turbo-q4/`（`run_asr_and_diff.py` 自动从 ModelScope 国内镜像拉取并永久缓存） |
+
+---
+
 ## 工作流总览（6 个阶段）
 
 ```text
@@ -70,13 +81,13 @@ Phase 6 声画字幕抽查验收  ←  Phase 5 Editroom 搭轨  ←  Phase 4 60f
 
 ## Phase 3：手术级人声精剪 + 四锁精准对齐（零漂移核心！）
 
-1. **切片体检 + 生成轻量听音 MP3**：
+1. **切片体检 + 生成轻量听音 MP3（自动中文数字自然排序 + 绑定 `storyboard.json`）**：
    ```bash
    PATH="/opt/homebrew/bin:$PATH" python3 <skill_dir>/scripts/inspect_audio.py \
-     --intro 开头露脸.mp4 --audio-dir 口播 --out-dir work/inspect
+     --intro 开头露脸.mp4 --audio-dir 口播 --storyboard storyboard.json --out-dir work/inspect
    ```
 2. **听音删废句 + 统一响度精剪**：
-   - **自动启用本地中文 ASR（`mlx-whisper`）**：先运行 [run_asr_and_diff.py](./scripts/run_asr_and_diff.py) 自动检测本机 ASR 并标出重复卡壳的 `[SUSPECT]` 候选废块（省掉 80% 听音 Token）；若脚本返回退出码 `2`（尚未安装），**主动发起一次 `uv tool install mlx-whisper` 安装**（安装后永久留在本机 `~/.local/bin/mlx_whisper`，后续每期自动离线静默运行）：
+   - **自动启用本地中文 ASR（`mlx-whisper`）**：先运行 [run_asr_and_diff.py](./scripts/run_asr_and_diff.py) 自动检测本机 ASR 并标出重复卡壳的 `[SUSPECT]` 候选废块（省掉 80% 听音 Token）；若脚本返回退出码 `2`（尚未安装），**主动发起一次 `uv tool install --index-url https://pypi.tuna.tsinghua.edu.cn/simple mlx-whisper` 安装**（安装后永久留在本机 `~/.local/bin/mlx_whisper`，模型权重会由脚本自动从 ModelScope 拉取缓存至 `~/.cache/mlx-whisper/whisper-large-v3-turbo-q4/`，后续每期完全离线运行）：
      ```bash
      python3 <skill_dir>/scripts/run_asr_and_diff.py --mode retakes --chunks work/inspect/chunks.json --out-dir work/asr_raw
      ```
@@ -92,7 +103,7 @@ Phase 6 声画字幕抽查验收  ←  Phase 5 Editroom 搭轨  ←  Phase 4 60f
        --storyboard storyboard.json --plan work/timeline_plan.json --asr-dir work/asr
      ```
      脚本会自动：① 用单调序列对齐将真实语速时间戳锁定回 `storyboard.json` 原稿（保留原稿零错字 + 专业英文词准确 + 画面在每拍首句开口前 `0.05s` 精准切入）；② 对临场改词偏离度超 35% 的句子输出 `[DIFF]` 实录对照，及时同步字幕避免“嘴型和字幕打架”！
-     > 注：不要用 Editroom 内置转写做中文识别（常落入英文 locale）。未装本地 ASR 时建议用户安装一次 `uv tool install mlx-whisper`。
+     > 注：不要用 Editroom 内置转写做中文识别（常落入英文 locale）。未装本地 ASR 时执行一次 `uv tool install --index-url https://pypi.tuna.tsinghua.edu.cn/simple mlx-whisper` 即可。
    - **模式 B（无 ASR 时的兜底）—— 拍级 Chunk 显式锚定**：
      在 `work/beat_anchors.json` 中给每个短 `beat_id` 显式绑定其起始保留 `chunk_idx`（因每段仅 25~45s、8~14 个 chunk，核对极准），再运行：
      ```bash
@@ -104,7 +115,7 @@ Phase 6 声画字幕抽查验收  ←  Phase 5 Editroom 搭轨  ←  Phase 4 60f
 
 ---
 
-## Phase 4：一键录制 60fps 动态画面 + 透明字幕轨预制 + 音效合成
+## Phase 4：一键录制 60fps 动态画面 + 直合 V1 字幕 + 音效合成
 
 1. **暖米白漫画白板（默认）—— 一键连播录制 + 自动并行切片**：
    - 使用 Chrome DevTools MCP 打开 `补充画面.html?pure=1`，`resize_page(1120, 630)`（Retina 2x 精确 `2240×1260` 16:9 全幅）；
@@ -115,18 +126,19 @@ Phase 6 声画字幕抽查验收  ←  Phase 5 Editroom 搭轨  ←  Phase 4 60f
        --video <screencast.webm> --states work/visual_states.json --timeline work/aligned_timeline.json
      ```
    - **强制抽检**：用 `read_file` 查看至少 2 张切片首帧 JPG，确认 100% 满屏无白边、SVG 元素零飞位。
-2. **一次性生成整片透明背景字幕轨（把 290 次 Editroom MCP 字幕调用压成 2 次！）**：
+2. **将毫秒级对齐字幕直接并行合入 V1 画面片段（彻底零 Editroom 字幕 MCP 调用！）**：
    运行 [render_subtitle_overlay.py](./scripts/render_subtitle_overlay.py)：
    ```bash
    PATH="/opt/homebrew/bin:$PATH" python3 <skill_dir>/scripts/render_subtitle_overlay.py \
-     --timeline work/aligned_timeline.json --out work/clips_ready/subtitles_overlay.mov
+     --timeline work/aligned_timeline.json \
+     --src-clips-dir work/clips_ready --out-clips-dir work/clips_subbed
    ```
-   - 调用 macOS 原生 CoreText `PingFangSC-Semibold` 渲染高清晰度透明 PNG（自动支持 `**关键词**` 暖黄 `#FFD95A` 高亮 + `#1E2430` 粗墨水描边 + 柔和投影），压制成 **1 条 Apple ProRes 4444 透明通道 `.mov`**；
-   - 也可加 `--burn-onto <exported.mp4>` 直接把字幕压进导出成片。
+   - 在 Phase 3 拿到毫秒级 ASR 对齐时间轴后执行，调用 macOS 原生 CoreText `PingFangSC-Semibold` 渲染透明字幕（自动支持 `**关键词**` 暖黄 `#FFD95A` 高亮 + `#1E2430` 粗墨水描边 + 柔和投影），6 线程并行压入全部 V1 片段（含开头露脸），约 20 秒搞定且完全规避 Editroom 上层视频轨不透明渲染 Alpha 通道的坑；
+   - 也可加 `--burn-onto <exported.mp4> --out <final.mp4>` 在导出后一次性压制。
 3. **（可选）静态 PNG 模式 + 3 枚轻音效合成**：
    - 若某期采用静态暗黑聚光灯风，或只需生成 `sfx_whoosh.wav` / `sfx_pop.wav` / `sfx_ding.wav`，调用 [render_slides_and_sfx.py](./scripts/render_slides_and_sfx.py)。
 4. **预处理开头露脸与静音录屏**：
-   - 运行 [prep_screen_clips.py](./scripts/prep_screen_clips.py) 精裁露脸框（去除桌面边框）、`-an` 剥离音轨，统一 `1920×1080 @ 60fps`。
+   - 运行 [prep_screen_clips.py](./scripts/prep_screen_clips.py) 精裁露脸框（去除桌面边框）、`-an` 剥离音轨，统一 `1920×1080 @ 60fps`（先于步骤 2 执行，这样露脸段也会一并合成同款字幕）。
 
 ---
 
@@ -134,24 +146,30 @@ Phase 6 声画字幕抽查验收  ←  Phase 5 Editroom 搭轨  ←  Phase 4 60f
 
 > **安全红线**：操作前先调用 `get_project` 检查当前时间轴；若用户开着旧工程，**必须先让用户新建空白工程或明确授权清空**，绝不静默覆盖！
 
-1. **序列与 6 条标准轨**：
+1. **序列与标准轨（全程零字幕 MCP 调用！）**：
    - `set_sequence(width=1920, height=1080, fps=60, hdr=false)`
-   - **`V1`**：主画面（直读 `aligned_timeline.json -> visual_events`，背靠背无缝衔接，**零黑帧**；按 `transition` 自动加 `dissolve`，末段加 `fade_out: 1.2`）
+   - **`V1`**：带毫秒级字幕的主画面（直读 `work/clips_subbed/` + `aligned_timeline.json -> visual_events`，背靠背无缝衔接，**零黑帧**；按 `transition` 自动加 `dissolve`，末段加 `fade_out: 1.2`）
    - **`V2`**：（如有真实录屏）顶部场景角标
-   - **`V3`**：**整片透明字幕轨** —— 直接 `import_media("work/clips_ready/subtitles_overlay.mov")` + `add_clip(track="V3", at=0)` **共 2 次调用搞定全片字幕！**（仅当用户明确要求在 Editroom 里逐条手改文字时，才回退到逐条 `add_title`）
+   - **`V3`**：留空（字幕已在 Phase 4 精准合入 `V1`，并同步留存 `<project>_字幕.srt` 备用；仅当用户明确要求在 Editroom 里逐条手改文字时，才回退到逐条 `add_title`）
    - **`A1`**：精剪归一化纯人声（`gain_db=5`）
    - **`A2`**：轻快垫底 BGM（单 clip `gain_db=-27` + 淡入淡出，轨 `gain_db=-3`）
    - **`A3`**：定制 UI 音效（直读 `aligned_timeline.json -> sfx_events`，轨 `gain_db=-10`）
 
 ---
 
-## Phase 6：双维度验收与交付
+## Phase 6：双维度验收、封面/章节导出与磁盘瘦身
 
 1. **视觉与同步双验收（强制！）**：
-   - 检查 `align_storyboard.py` 是否零 `[ERROR]` / 零语速异常告警；
+   - 检查 `align_storyboard.py` 是否零 `[ERROR]` / 零语速异常告警（所有 `visual_events` 已自动对齐 `60fps` 整数帧边界，确保零黑帧、转场 100% 成功）；
    - 调用 `get_frame` 抽查全片 **前 / 中 / 后至少 4 个代表时间点**，用 `read_file` 肉眼确认：
      - 满屏无黑帧、无白边、无桌面边框；
-     - 当前时间点上的 **`V1` 画面拍点内容** 与 **`V3` 字幕文字** 100% 匹配，且字幕稳坐底部安全区无遮挡。
-2. **交付提醒**：
-   - 提醒用户在 Editroom 中按 `Command + Shift + S` 另存新工程并空格预览；
-   - 确认满意后再导出最终成片。
+     - 当前时间点上的 **`V1` 画面拍点内容** 与 **合入画面的底部字幕文字** 100% 匹配，且字幕稳坐底部安全区无遮挡。
+2. **附赠发布资产（0 Token）**：
+   - `<project>_章节时间戳.txt`：已由 `align_storyboard.py` 自动生成（可直接粘进 B 站/YouTube 简介）；
+   - `<project>_封面.png`：可通过 `prep_screen_clips.py`（配置 `cover_src` / `cover_out`）从 `Scene 0` 一键抽取 `1920×1080` 高清封面图。
+3. **交付提醒与磁盘瘦身**：
+   - 提醒用户在 Editroom 中按 `Command + Shift + S` 另存新工程并空格预览；确认满意后再导出最终成片；
+   - 导出前/后可运行 [cleanup_work.py](./scripts/cleanup_work.py) 安全清理 `work/` 中间切片（`--stage pre-export` 保护 Editroom 引用素材；`--stage post-export` 导出后深度瘦身）：
+     ```bash
+     python3 <skill_dir>/scripts/cleanup_work.py --work-dir work --stage pre-export
+     ```
